@@ -1,0 +1,17 @@
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+*.key
+*.env*
+*.log
+*.pem
+*.json
+*.jpg
+*.png
+*.webp
+*.exe
+.venv/
+dist/
+build/
+run/

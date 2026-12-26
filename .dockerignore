@@ -1,0 +1,5 @@
+*
+!requirements.txt
+!keshly_scanner/
+keshly_scanner/*
+!keshly_scanner/*.py

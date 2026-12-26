@@ -1,0 +1,6 @@
+httpx==0.29.0
+PyJWT[crypto]==2.15.1
+cryptography==51.0.1
+pydantic==2.14.4
+Pillow==13.0.0
+PyNaCl==1.6.2
