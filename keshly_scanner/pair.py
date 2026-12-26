@@ -20,9 +20,7 @@ def origin(url: str) -> str:
 def envelope(key: str, profile: dict) -> str:
     public = PublicKey(base64.b64decode(key, validate=True))
     packet = {"at": int(time.time()), "purpose": "scanner-v1", "profile": profile}
-    encrypted = SealedBox(public).encrypt(
-        json.dumps(packet, separators=(",", ":")).encode()
-    )
+    encrypted = SealedBox(public).encrypt(json.dumps(packet, separators=(",", ":")).encode())
     return base64.b64encode(encrypted).decode()
 
 
@@ -34,14 +32,10 @@ def pair(url, code, *, consent, profile_name="default"):
     if not re.fullmatch("[A-Z2-7]{16}", code):
         raise auth.ScannerError("Введите все 16 символов кода из приложения.")
     try:
-        with httpx.Client(
-            trust_env=False, follow_redirects=False, timeout=12
-        ) as client:
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=12) as client:
             info = client.post(base + "/pair-info", json={"code": code})
             if info.status_code == 403:
-                raise auth.ScannerError(
-                    "Код неверный или истёк. Получите новый в приложении."
-                )
+                raise auth.ScannerError("Код неверный или истёк. Получите новый в приложении.")
             if info.status_code == 429:
                 raise auth.ScannerError("Слишком много попыток. Подождите минуту.")
             info.raise_for_status()
@@ -49,9 +43,26 @@ def pair(url, code, *, consent, profile_name="default"):
             PublicKey(base64.b64decode(key, validate=True))
     except auth.ScannerError:
         raise
+    except FileNotFoundError:
+        raise auth.ScannerError(
+            "Не найден файл для защищённого соединения. Откройте обновлённую версию Keshly Scanner."
+        ) from None
+    except httpx.TimeoutException:
+        raise auth.ScannerError("Сервер не ответил вовремя. Повторите попытку.") from None
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        if status == 503:
+            raise auth.ScannerError(
+                "Сканер на сервере временно недоступен. Проверьте статус в приложении."
+            ) from None
+        raise auth.ScannerError(f"Сервер не принял запрос подключения (HTTP {status}).") from None
+    except (httpx.RequestError, OSError):
+        raise auth.ScannerError(
+            "Не удалось установить защищённое соединение. Проверьте сеть и время на компьютере."
+        ) from None
     except Exception:
         raise auth.ScannerError(
-            "Не удалось проверить сервер. Проверьте адрес и соединение."
+            "Сервер прислал некорректный ключ подключения. Вход остановлен."
         ) from None
 
     profile = auth.login(profile_name)
@@ -59,9 +70,7 @@ def pair(url, code, *, consent, profile_name="default"):
         box = envelope(key, profile)
         if len(box) > 32768:
             raise ValueError()
-        with httpx.Client(
-            trust_env=False, follow_redirects=False, timeout=25
-        ) as client:
+        with httpx.Client(trust_env=False, follow_redirects=False, timeout=25) as client:
             answer = client.post(base + "/connect", json={"code": code, "box": box})
             if answer.status_code == 200 and answer.json()["connected"] is True:
                 return

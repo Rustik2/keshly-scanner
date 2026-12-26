@@ -45,9 +45,7 @@ class Handoff(unittest.TestCase):
             ("DELETE", "/session"),
         ]:
             for token in [b"", b"Bearer bogus"]:
-                self.assertEqual(
-                    self.server.dispatch(method, route, token, b"example"), (401, {})
-                )
+                self.assertEqual(self.server.dispatch(method, route, token, b"example"), (401, {}))
         self.assertEqual(self.runtime.method_calls, [])
         self.assertEqual(self.request("POST", "/scan", b"data")[0], 409)
         self.runtime.analyze.assert_not_called()
@@ -56,13 +54,9 @@ class Handoff(unittest.TestCase):
         data = self.session()
         self.assertNotIn(b"sample", data)
         self.assertEqual(self.request("POST", "/session", self.session(False))[0], 403)
-        self.assertEqual(
-            self.request("POST", "/session", data), (200, {"connected": True})
-        )
+        self.assertEqual(self.request("POST", "/session", data), (200, {"connected": True}))
         self.assertEqual(self.request("POST", "/session", data)[0], 423)
-        self.assertEqual(
-            self.request("GET", "/status")[1]["account"], "a•••@example.org"
-        )
+        self.assertEqual(self.request("GET", "/status")[1]["account"], "a•••@example.org")
         self.assertEqual(self.request("POST", "/responses", b"data")[0], 404)
         self.runtime.analyze.return_value = {"draft": True}
         self.assertEqual(self.request("POST", "/scan", b"data"), (200, {"draft": True}))
@@ -85,9 +79,7 @@ class Handoff(unittest.TestCase):
     def test_limit_and_failed_revoke(self):
         self.request("POST", "/session", self.session())
         self.runtime.analyze.side_effect = auth.UsageLimitError("demo")
-        self.assertEqual(
-            self.request("POST", "/scan", b"file"), (429, {"limited": True})
-        )
+        self.assertEqual(self.request("POST", "/scan", b"file"), (429, {"limited": True}))
         self.runtime.disconnect.side_effect = auth.ScannerError("private")
         self.assertEqual(
             self.request("DELETE", "/session")[1],
@@ -111,6 +103,49 @@ class Handoff(unittest.TestCase):
                     pair.pair(url, self.code, consent=True)
             login.assert_not_called()
 
+    def test_missing_tls_dependency_cannot_start_login(self):
+        with (
+            patch.object(httpx, "Client", side_effect=FileNotFoundError("private path")),
+            patch.object(auth, "login") as login,
+            self.assertRaisesRegex(auth.ScannerError, "Не найден файл") as error,
+        ):
+            pair.pair("https://example.org", self.code, consent=True)
+        self.assertNotIn("private path", str(error.exception))
+        login.assert_not_called()
+
+    def test_failure_reasons_are_actionable_without_sensitive_data(self):
+        for status, message in [
+            (403, "Код неверный"),
+            (429, "Слишком много"),
+            (503, "временно недоступен"),
+            (400, "HTTP 400"),
+            (200, "ключ подключения"),
+        ]:
+            with (
+                self.subTest(status=status),
+                patch.object(httpx, "Client") as client,
+                patch.object(auth, "login") as login,
+            ):
+                handle = client.return_value.__enter__.return_value
+                handle.post.return_value = httpx.Response(
+                    status,
+                    json={"detail": self.code},
+                    request=httpx.Request("POST", "https://example.org"),
+                )
+                with self.assertRaisesRegex(auth.ScannerError, message) as failure:
+                    pair.pair("https://example.org", self.code, consent=True)
+                self.assertNotIn(self.code, str(failure.exception))
+                login.assert_not_called()
+
+    def test_windows_offline_startup_checks_tls(self):
+        from keshly_scanner.windows import check
+
+        with patch.object(httpx, "Client") as client:
+            self.assertEqual(check("https://example.org", online=False), 0)
+            with patch("ssl.create_default_context", side_effect=FileNotFoundError()):
+                self.assertEqual(check("https://example.org", online=False), 12)
+            client.assert_not_called()
+
     def test_complete_sealed_transfer(self):
         client = httpx.Client
 
@@ -121,9 +156,7 @@ class Handoff(unittest.TestCase):
             packet = json.loads(req.content)
             self.assertEqual(packet["code"], self.code)
             if req.url.path.endswith("pair-info"):
-                return httpx.Response(
-                    200, json={"key": self.request("GET", "/status")[1]["key"]}
-                )
+                return httpx.Response(200, json={"key": self.request("GET", "/status")[1]["key"]})
             self.assertEqual(req.url.path, "/api/scanner/connect")
             status, body = self.request(
                 "POST",
