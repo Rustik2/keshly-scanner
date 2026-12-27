@@ -5,10 +5,12 @@ import sys
 
 import httpx
 
+from . import socket_path
+
 
 def healthy():
     try:
-        transport = httpx.HTTPTransport(uds="/run/scanner/scanner.sock", trust_env=False)
+        transport = httpx.HTTPTransport(uds=str(socket_path()), trust_env=False)
         with httpx.Client(transport=transport, trust_env=False, timeout=4) as client:
             reply = client.get(
                 "http://scanner/status",

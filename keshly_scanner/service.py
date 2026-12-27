@@ -9,7 +9,6 @@ import stat
 import threading
 import time
 from http.server import BaseHTTPRequestHandler
-from pathlib import Path
 from socketserver import ThreadingMixIn
 
 if os.name == "posix":
@@ -19,18 +18,17 @@ else:
 
 from nacl.public import PrivateKey, SealedBox
 
-from .auth import Runtime, ScannerError, UsageLimitError
+from . import socket_path
+from .auth import DictationInput, Runtime, ScannerError, UsageLimitError
 
-SOCKET = Path("/run/scanner/scanner.sock")
 LIMIT = 10 * 1024 * 1024
+DICTATION_LIMIT = 40 * 1024  # Includes JSON escaping of up to 3000 Unicode characters.
 
 
 class Service:
     def __init__(self, runtime, secret):
         if not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", secret):
-            raise ValueError(
-                "Set an independent SCANNER_SECRET (at least 32 random bytes)."
-            )
+            raise ValueError("Set an independent SCANNER_SECRET (at least 32 random bytes).")
         self.expected = f"Bearer {secret}".encode()
         self.runtime = runtime
         self.guard = threading.RLock()
@@ -42,14 +40,15 @@ class Service:
     def dispatch(self, method, path, bearer, data):
         if not hmac.compare_digest(bearer, self.expected):
             return 401, {}
-        if (method, path) == ("POST", "/scan"):
-            return self.scan(data)
+        if method == "POST" and path in ("/scan", "/dictate"):
+            return self.scan(data, dictation=path == "/dictate")
         with self.guard:
             if (method, path) == ("GET", "/status"):
                 public = base64.b64encode(bytes(self.key.public_key)).decode()
                 active = self.allowed and self.runtime.connected()
                 return 200, {
                     "connected": active,
+                    "dictation": True,
                     "key": public,
                     "account": self.runtime.account() if active else "",
                 }
@@ -81,15 +80,9 @@ class Service:
             raw = SealedBox(self.key).decrypt(base64.b64decode(encoded, validate=True))
             self.key = PrivateKey.generate()
             payload = json.loads(raw)
-            if (
-                set(payload) != {"profile", "at", "purpose"}
-                or payload["purpose"] != "scanner-v1"
-            ):
+            if set(payload) != {"profile", "at", "purpose"} or payload["purpose"] != "scanner-v1":
                 return 400, {}
-            if (
-                type(payload["at"]) is not int
-                or not -30 <= time.time() - payload["at"] < 120
-            ):
+            if type(payload["at"]) is not int or not -30 <= time.time() - payload["at"] < 120:
                 return 403, {}
             profile = payload["profile"]
             if not isinstance(profile, dict):
@@ -104,8 +97,8 @@ class Service:
             if isinstance(profile, dict):
                 profile.clear()
 
-    def scan(self, data):
-        if not 0 < len(data) <= LIMIT:
+    def scan(self, data, *, dictation=False):
+        if not 0 < len(data) <= (DICTATION_LIMIT if dictation else LIMIT):
             return 413, {}
         if not self.busy.acquire(blocking=False):
             return 503, {}
@@ -115,7 +108,14 @@ class Service:
                     return 409, {}
                 version = self.generation
             try:
-                result = self.runtime.analyze(data)
+                if dictation:
+                    try:
+                        packet = DictationInput.model_validate_json(data)
+                    except ValueError:
+                        return 400, {}
+                    result = self.runtime.dictate(packet.text, packet.today)
+                else:
+                    result = self.runtime.analyze(data)
             except UsageLimitError:
                 return 429, {"limited": True}
             except ScannerError:
@@ -152,9 +152,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
         service = self.server.service
         headers = self.headers.get_all("Authorization", [])
-        if len(headers) != 1 or not hmac.compare_digest(
-            headers[0].encode(), service.expected
-        ):
+        if len(headers) != 1 or not hmac.compare_digest(headers[0].encode(), service.expected):
             return self.answer(401, {})
         sizes = self.headers.get_all("Content-Length", ["0"])
         if (
@@ -164,16 +162,14 @@ class Handler(BaseHTTPRequestHandler):
         ):
             return self.answer(400, {})
         length = int(sizes[0])
-        maximum = LIMIT if self.path == "/scan" else 33792
+        maximum = {"/scan": LIMIT, "/dictate": DICTATION_LIMIT}.get(self.path, 33792)
         if length > maximum:
             return self.answer(413, {})
         data = self.rfile.read(length)
         if len(data) != length:
             return self.answer(400, {})
         try:
-            result = service.dispatch(
-                self.command, self.path, headers[0].encode(), data
-            )
+            result = service.dispatch(self.command, self.path, headers[0].encode(), data)
         except Exception:
             result = (500, {})
         self.answer(*result)
@@ -190,20 +186,17 @@ class Server(ThreadingMixIn, UnixStreamServer):
 
 def run():
     if os.name != "posix":
-        raise RuntimeError(
-            "The service needs Unix sockets. Use scan or pair on Windows."
-        )
+        raise RuntimeError("The service needs Unix sockets. Use scan or pair on Windows.")
     os.umask(0o077)
     runtime = Runtime(os.environ["SCANNER_HOST_ID"])
     service = Service(runtime, os.environ["SCANNER_SECRET"])
-    folder = SOCKET.parent.stat()
+    path = socket_path()
+    folder = path.parent.stat()
     if folder.st_uid != os.getuid() or stat.S_IMODE(folder.st_mode) != 0o700:
-        raise RuntimeError(
-            "Use a private socket directory owned by the service user (0700)."
-        )
-    if SOCKET.is_socket():
-        SOCKET.unlink()
-    with Server(str(SOCKET), Handler) as server:
+        raise RuntimeError("Use a private socket directory owned by the service user (0700).")
+    if path.is_socket():
+        path.unlink()
+    with Server(str(path), Handler) as server:
         server.service = service
         server.serve_forever()
 

@@ -1,13 +1,16 @@
 """Offline protocol tests. No account, Telegram session or live server required."""
 
 import json
+import os
 import time
 import unittest
 from unittest.mock import Mock, patch
 
 import httpx
 
-from keshly_scanner import auth, pair, service
+from keshly_scanner import auth, health, pair, service
+
+TRANSCRIPT = {"text": "Кофе 150, такси 500", "today": "2026-01-02"}
 
 
 class Handoff(unittest.TestCase):
@@ -41,6 +44,7 @@ class Handoff(unittest.TestCase):
         for method, route in [
             ("GET", "/status"),
             ("POST", "/scan"),
+            ("POST", "/dictate"),
             ("POST", "/session"),
             ("DELETE", "/session"),
         ]:
@@ -49,6 +53,66 @@ class Handoff(unittest.TestCase):
         self.assertEqual(self.runtime.method_calls, [])
         self.assertEqual(self.request("POST", "/scan", b"data")[0], 409)
         self.runtime.analyze.assert_not_called()
+        self.assertEqual(self.request("POST", "/dictate", json.dumps(TRANSCRIPT).encode())[0], 409)
+        self.runtime.dictate.assert_not_called()
+
+    def test_owner_dictation_and_exact_envelope(self):
+        self.assertIs(self.request("GET", "/status")[1]["dictation"], True)
+        self.request("POST", "/session", self.session())
+        for extra in ("instructions", "api_key", "category", "file", "model", "audio"):
+            packet = json.dumps(TRANSCRIPT | {extra: "untrusted"}).encode()
+            self.assertEqual(self.request("POST", "/dictate", packet), (400, {}))
+        for data in (b"{}", b"not-json", b"\x80", b'"command"'):
+            self.assertEqual(self.request("POST", "/dictate", data), (400, {}))
+        self.assertEqual(self.request("POST", "/dictate", b"x" * 40961), (413, {}))
+        self.runtime.dictate.assert_not_called()
+        payload = json.dumps(TRANSCRIPT).encode()
+        draft = {"expenses": [], "warning": "Расходы не найдены."}
+        self.runtime.dictate.return_value = draft
+        self.assertEqual(self.request("POST", "/dictate", payload), (200, draft))
+        self.runtime.dictate.assert_called_once_with(TRANSCRIPT["text"], TRANSCRIPT["today"])
+        self.runtime.analyze.assert_not_called()
+
+    def test_dictation_limit_concurrency_and_revoke(self):
+        self.request("POST", "/session", self.session())
+        payload = json.dumps(TRANSCRIPT).encode()
+        with self.server.busy:
+            self.assertEqual(self.request("POST", "/dictate", payload), (503, {}))
+        self.runtime.dictate.side_effect = auth.UsageLimitError("private")
+        self.assertEqual(self.request("POST", "/dictate", payload), (429, {"limited": True}))
+        self.runtime.dictate.side_effect = auth.ScannerError("private")
+        self.assertEqual(self.request("POST", "/dictate", payload), (422, {}))
+
+        def revoked(*_):
+            self.request("DELETE", "/session")
+            return {"expenses": [], "warning": "private"}
+
+        self.runtime.dictate.side_effect = revoked
+        self.assertEqual(self.request("POST", "/dictate", payload), (409, {}))
+
+    def test_restricted_socket_names_shared_with_health_probe(self):
+        with patch.dict(os.environ, SCANNER_SECRET=self.secret):
+            os.environ.pop("SCANNER_SOCKET_NAME", None)
+            self.assertEqual(service.socket_path().as_posix(), "/run/scanner/scanner.sock")
+            for name in ("scanner.sock", "scanner-v2.sock"):
+                os.environ["SCANNER_SOCKET_NAME"] = name
+                self.assertEqual(service.socket_path().as_posix(), "/run/scanner/" + name)
+                with (
+                    patch.object(httpx, "HTTPTransport") as transport,
+                    patch.object(httpx, "Client") as client,
+                ):
+                    client.return_value.__enter__.return_value.get.return_value = httpx.Response(
+                        200, json={"connected": False}
+                    )
+                    self.assertTrue(health.healthy())
+                    transport.assert_called_once_with(
+                        uds=str(service.socket_path()), trust_env=False
+                    )
+            for name in ("", "test.sock", "../scanner.sock", "/tmp/scanner.sock"):
+                os.environ["SCANNER_SOCKET_NAME"] = name
+                with self.assertRaises(ValueError):
+                    service.socket_path()
+                self.assertFalse(health.healthy())
 
     def test_enrollment_revoke_and_replay(self):
         data = self.session()

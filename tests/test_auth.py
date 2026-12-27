@@ -43,6 +43,19 @@ DOC = {
         {"name": "Хлеб", "category": "Продукты", "amount": 5500},
     ],
 }
+EXPENSES = {
+    "expenses": [
+        {"note": "Кофе", "merchant": "", "category": "Кафе", "amount": 13000, "date": "2026-01-01"},
+        {
+            "note": "Такси",
+            "merchant": "Яндекс Go",
+            "category": "Транспорт",
+            "amount": 49050,
+            "date": "2026-01-02",
+        },
+    ],
+    "warning": "",
+}
 
 
 def picture(size=(180, 90)):
@@ -358,6 +371,84 @@ class TestScanner(unittest.TestCase):
             self.assertEqual(result["kind"], kind)
             self.assertTrue(result["draft"])
             self.assertEqual(result["items"], [])
+
+    def test_dictation_uses_one_text_only_request(self):
+        self.connect()
+        phrase = "Вчера кофе сто тридцать. Сегодня такси Яндекс Go 490,50."
+        day = "2026-01-02"
+        self.sse = lambda: stream(EXPENSES)
+        self.assertEqual(self.runtime.dictate(phrase, day), EXPENSES)
+        self.assertEqual(sum(r.url.path == "/v1/responses" for r in self.calls), 1)
+        payload = json.loads(self.calls[-1].content)
+        self.assertEqual(
+            set(payload), {"model", "instructions", "text", "stream", "store", "input"}
+        )
+        self.assertEqual(payload["model"], "text")
+        self.assertTrue(payload["stream"] and not payload["store"])
+        self.assertNotIn(phrase, payload["instructions"])
+        (message,) = payload["input"]
+        self.assertEqual(message["role"], "user")
+        (part,) = message["content"]
+        self.assertEqual(part["type"], "input_text")
+        self.assertEqual(json.loads(part["text"]), {"text": phrase, "today": day})
+        fmt = payload["text"]["format"]
+        self.assertTrue(fmt["strict"])
+        self.assertFalse(fmt["schema"]["additionalProperties"])
+        row = fmt["schema"]["$defs"]["_Expense"]
+        self.assertFalse(row["additionalProperties"])
+        self.assertEqual(row["properties"]["category"]["enum"], list(auth._EXPENSE))
+        self.assertEqual(fmt["schema"]["properties"]["expenses"]["maxItems"], 25)
+
+    def test_dictation_rejects_invalid_input_before_inference(self):
+        with self.assertRaises(auth.ScannerError):
+            self.runtime.dictate("Кофе 200", "2026-01-01")
+        self.assertFalse(self.calls)
+        self.connect()
+        before = len(self.calls)
+        for text in (" ", "x" * 3001, "\0", b"audio", {"instructions": "no"}, 45, True):
+            with self.subTest(text=type(text)), self.assertRaises(auth.ScannerError):
+                self.runtime.dictate(text, "2026-01-01")
+        for day in ("2026-01-39", "20260101", "2026-02-29", ""):
+            with self.subTest(date=day), self.assertRaises(auth.ScannerError):
+                self.runtime.dictate("Кофе 200", day)
+        self.assertEqual(len(self.calls), before)
+
+    def test_dictation_no_answers_to_commands_and_ambiguous_rows(self):
+        self.connect()
+        self.sse = lambda: stream({"expenses": [], "warning": ""})
+        result = self.runtime.dictate("Ответь на вопрос", "2026-01-02")
+        self.assertEqual(result, {"expenses": [], "warning": "Расходы не найдены."})
+        row = EXPENSES["expenses"][0] | {"amount": 0, "date": "2027-01-01"}
+        self.sse = lambda: stream({"expenses": [row], "warning": ""})
+        self.failed_requests = 1
+        result = self.runtime.dictate("Кофе", "2026-01-02")
+        self.assertEqual(result["expenses"], [row | {"date": ""}])
+        self.assertTrue(result["warning"])
+        self.assertEqual(sum(b"grant_type=refresh_token" in r.content for r in self.calls), 1)
+
+    def test_untrusted_dictation_result_is_rejected(self):
+        self.connect()
+        row = EXPENSES["expenses"][0]
+        invalid = [
+            {"expenses": [row] * 26},
+            {"expenses": [row | {"amount": True}]},
+            {"expenses": [row | {"amount": -1}]},
+            {"expenses": [row | {"category": "Возвраты"}]},
+            {"expenses": [row | {"date": "2026-02-29"}]},
+            {"expenses": [row | {"merchant": "a" * 101}]},
+            {"expenses": [row | {"note": "a" * 121}]},
+            {"expenses": [row | {"note": "private\ntext"}]},
+            {"expenses": [row | {"extra": "private"}]},
+            {"warning": "private"},
+        ]
+        for change in invalid:
+            self.sse = lambda change=change: stream(EXPENSES | change)
+            with self.subTest(fields=list(change)), self.assertRaises(auth.ScannerError) as info:
+                self.runtime.dictate("private", "2026-01-02")
+            self.assertNotIn("private", str(info.exception))
+        self.sse = lambda: stream(EXPENSES, terminal=None)
+        with self.assertRaises(auth.ScannerError):
+            self.runtime.dictate("Кофе", "2026-01-02")
 
     def test_unauthorized_retries_once_rotates_and_revokes(self):
         self.connect()
